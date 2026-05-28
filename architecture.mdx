@@ -1,0 +1,176 @@
+---
+title: "Architecture"
+description: "Composants, réseau, flux d'appel et modèle de données"
+---
+
+## Vue d'ensemble
+
+La solution sépare strictement **l'interface d'intégration** (proxy stable exposé au système client)
+du **moteur d'appels vocaux** (plateforme dérivée de dograh, basée sur Pipecat). L'ensemble tourne
+en conteneurs Docker derrière un reverse proxy TLS, avec des services de support (base de données,
+file de tâches, stockage objet).
+
+```mermaid
+flowchart TB
+    client["Système client"]
+    agent["Agent (téléphone)"]
+
+    subgraph serveur["Serveur — Scaleway Paris (Docker, réseau privé app-network)"]
+        caddy["caddy<br/>:80 / :443 — TLS auto"]
+        proxy["sms-proxy<br/>:8000 — API d'intégration"]
+        api["api (moteur dograh)<br/>:8000 — Pipecat"]
+        dash["dashboard<br/>:8501 — Streamlit (admin)"]
+        mock["mock-callback<br/>:8080 — tests"]
+        pg[("PostgreSQL<br/>pgvector")]
+        redis[("Redis<br/>ARQ")]
+        minio[("MinIO<br/>audio/transcripts")]
+    end
+
+    twilio["Twilio"]
+    stt["Deepgram (STT)"]
+    llm["OpenAI (LLM)"]
+    tts["ElevenLabs (TTS)"]
+
+    client -->|"POST /api/v1/calls/* (X-API-Key)"| caddy
+    caddy -->|"/api/v1/calls/*"| proxy
+    caddy -->|"webhooks téléphonie, reste"| api
+    proxy -->|"clé interne (dgr_…)"| api
+    api --> twilio --> agent
+    api -. "flux audio" .-> stt
+    api -. "transcription" .-> llm
+    api -. "synthèse" .-> tts
+    api --> pg
+    api --> redis
+    api --> minio
+    api -->|"callback signé HMAC"| client
+    caddy -->|"Basic Auth"| dash
+```
+
+## Composants
+
+| Conteneur | Image | Port interne | Rôle |
+| --- | --- | --- | --- |
+| `caddy` | `caddy:2-alpine` | 80 / 443 (exposés) | Reverse proxy, TLS Let's Encrypt automatique |
+| `sms-proxy` | `custom-sms-proxy` | 8000 (privé) | API d'intégration : auth, routage clé→workflow, validation, normalisation |
+| `api` | `custom-dograh-api` | 8000 (privé) | Moteur d'appels vocaux Pipecat, téléphonie, callbacks |
+| `dashboard` | `custom-dograh-dashboard` | 8501 (privé) | Admin Streamlit (déclenchement, suivi, transcriptions) |
+| `mock-callback` | `custom-mock-callback` | 8080 (privé) | Réception de callbacks pour tests |
+| `postgres` | `pgvector/pgvector:pg17` | 5432 (privé) | Base de données |
+| `redis` | `redis:7` | 6379 (privé) | File de tâches asynchrones (ARQ) |
+| `minio` | `minio/minio` | 9000 / 9001 (privé) | Stockage objet S3-compatible (audio, transcriptions) |
+
+<Note>
+  **Surface réseau** : seuls les ports **80/443** de `caddy` sont exposés publiquement. Tous les
+  autres services communiquent sur un **réseau Docker privé** (`app-network`) et ne sont pas
+  accessibles depuis Internet.
+</Note>
+
+### Routage Caddy
+
+```mermaid
+flowchart LR
+    A["callbot.viasay.fr"] -->|"/api/v1/calls/*"| P["sms-proxy:8000"]
+    A -->|"tout le reste<br/>(webhooks Twilio, /health…)"| M["api:8000"]
+    B["admin.callbot.viasay.fr"] -->|"/mock-callback/*<br/>(public)"| MK["mock-callback:8080"]
+    B -->|"reste<br/>(Basic Auth)"| D["dashboard:8501"]
+```
+
+### Volumes persistants
+
+| Volume | Contenu | Criticité |
+| --- | --- | --- |
+| `postgres_data` | Base (runs, contextes, historique callbacks) | Critique — sauvegarde quotidienne |
+| `minio_data` | Enregistrements audio, transcriptions | Élevée |
+| `redis_data` | File de tâches | Faible (reconstructible) |
+| `caddy_data` / `caddy_config` | Certificats TLS, état Caddy | Moyenne (regénérables) |
+
+## Stack technique
+
+| Couche | Technologie | Détail |
+| --- | --- | --- |
+| API / backend | FastAPI (Python 3.12), async | `asyncpg`, SQLAlchemy async |
+| Moteur vocal temps réel | Pipecat | Pipeline STT→LLM→TTS + détecteur de répondeur |
+| Téléphonie | Twilio | Appels sortants, webhooks de statut |
+| Speech-to-Text | Deepgram `nova-3` | Français, streaming |
+| LLM | OpenAI GPT-4.1-mini | Conduite du dialogue + extraction structurée |
+| Text-to-Speech | ElevenLabs `eleven_flash_v2_5` | Voix française, basse latence |
+| Base de données | PostgreSQL 17 (pgvector) | — |
+| File de tâches | Redis 7 + ARQ | Callbacks, jobs différés |
+| Stockage | MinIO (S3-compatible) | Audio + transcriptions |
+| Reverse proxy | Caddy 2 | TLS auto Let's Encrypt |
+| Orchestration | Docker Compose | Réseau privé `app-network` |
+
+## Flux d'un appel (séquence)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Système client
+    participant Cad as Caddy
+    participant P as sms-proxy
+    participant M as Moteur (api)
+    participant T as Twilio
+    participant A as Agent
+
+    C->>Cad: POST /api/v1/calls/trigger (X-API-Key + payload)
+    Cad->>P: route /api/v1/calls/*
+    P->>P: auth (compare_digest) + validation Pydantic
+    P->>P: mapping clé → workflow (test/prod)
+    P->>P: normalisation TTS (heures → lettres)
+    P->>M: initiate-call (clé interne, context_variables)
+    M->>M: création workflow_run
+    M->>T: demande d'appel sortant
+    T->>A: sonnerie
+    A-->>T: décroche
+    T->>M: webhook TwiML (média WebSocket)
+    M-->>A: conversation temps réel (STT ⇄ LLM ⇄ TTS)
+    M->>M: outil de fin d'appel → motif
+    M->>M: mapping motif → statut (1 des 10)
+    M->>C: POST callback (signé HMAC-SHA256)
+    C-->>M: 200 OK
+```
+
+<Note>
+  Le **proxy ne touche jamais au callback** : c'est le moteur (`api`) qui le signe et l'envoie
+  directement à l'`callback_url` du client. Le proxy ne fait que l'aller (trigger).
+</Note>
+
+## Variantes de flux
+
+```mermaid
+flowchart TD
+    start["Appel sortant"] --> dec{"Qui décroche ?"}
+    dec -->|"Humain"| conv["Conversation → motif → statut métier"]
+    dec -->|"Répondeur détecté"| retry{"Tentatives<br/>restantes ?"}
+    dec -->|"Pas de réponse / numéro KO"| failed["FAILED"]
+    retry -->|"Oui"| hangup["Raccroche + rappel<br/>(pas de callback)"]
+    hangup --> start
+    retry -->|"Non (dernier essai)"| vm["Message vocal déposé<br/>→ INJOIGNABLE"]
+    conv --> cb["Callback signé"]
+    vm --> cb
+    failed --> cb
+```
+
+## Modèle de données (workflow_run)
+
+Chaque appel est un **`workflow_run`** en base. Champs structurants :
+
+| Champ | Contenu |
+| --- | --- |
+| `id` | Identifiant interne du run |
+| `workflow_id` | Workflow cible (test vs prod) |
+| `initial_context` | Payload reçu (normalisé) + `_retry_config` (tentatives, délais) |
+| `gathered_context` | Résultat : `motif`, `call_disposition`, `call_tags`, `sms_callback_history` |
+| `transcript_url` | Pointeur MinIO vers la transcription |
+| `state` / `is_completed` | Cycle de vie du run |
+| `usage_info` | Métriques d'usage (durée, tokens, caractères de synthèse) |
+
+L'**historique des callbacks** (`gathered_context.sms_callback_history`) conserve chaque tentative
+d'envoi (URL, code de réponse, nombre de retries) — exploité par le dashboard et les alertes.
+
+## Isolation test / production
+
+Les environnements test et prod partagent **le même code, la même infrastructure et le même
+endpoint**. Seul le **workflow cible** diffère, déterminé par la clé d'API. Les deux workflows sont
+maintenus **strictement identiques** (même prompt, même configuration) ; la séparation sert à
+itérer et tester sans impacter la production. Voir [Environnements](/api/environnements).

@@ -1,0 +1,80 @@
+---
+title: "Introduction"
+description: "Callbot vocal de gestion des absences — vue d'ensemble de la solution"
+---
+
+## Qu'est-ce que le Callbot ?
+
+Le **Callbot** est une solution de **relance automatisée des absences par appel vocal** pilotée par
+intelligence artificielle. Il s'adresse aux opérateurs qui gèrent des équipes d'agents devant pointer
+à leur arrivée sur un site de travail (secteurs de la propreté, de la sécurité, des services, etc.).
+
+Lorsqu'un agent n'a pas enregistré son pointage à l'heure prévue, le **système client** déclenche un
+appel via l'API du Callbot. Le bot :
+
+<Steps>
+  <Step title="Appelle l'agent">
+    Appel téléphonique sortant automatique vers le numéro de l'agent absent.
+  </Step>
+  <Step title="Mène la conversation">
+    Un agent conversationnel vocal (temps réel) demande à l'agent s'il compte venir, et collecte
+    la raison de l'absence ou du retard.
+  </Step>
+  <Step title="Qualifie l'appel">
+    L'IA classe l'issue de l'appel dans l'un des **10 statuts** normalisés (retard, absence,
+    démission, injoignable…).
+  </Step>
+  <Step title="Renvoie le résultat">
+    Le résultat (statut, raison, transcription, métriques) est renvoyé au système client via un
+    **callback HTTP signé**, pour mise à jour de son outil de planification.
+  </Step>
+</Steps>
+
+## À qui s'adresse cette documentation
+
+<CardGroup cols={2}>
+  <Card title="Intégrateurs" icon="plug">
+    Équipes techniques qui déclenchent des appels et consomment les callbacks via l'API.
+    Voir la section **API d'intégration**.
+  </Card>
+  <Card title="Exploitation / SRE" icon="server">
+    Déploiement, supervision, gestion des incidents. Voir **Exploitation**.
+  </Card>
+  <Card title="Audit / Conformité" icon="shield-check">
+    Sécurité, traitement des données, traçabilité. Voir **Sécurité & conformité**.
+  </Card>
+  <Card title="Produit" icon="microphone">
+    Comportement du bot vocal et scénarios métier. Voir **Bot vocal**.
+  </Card>
+</CardGroup>
+
+## Périmètre fonctionnel
+
+<AccordionGroup>
+  <Accordion title="Ce que la solution fait">
+    - Appels sortants automatiques vers des numéros mobiles (format E.164).
+    - Conversation vocale en français, temps réel (STT → LLM → TTS).
+    - Détection de répondeur et dépôt d'un message vocal.
+    - Politique de relance configurable (plusieurs tentatives espacées).
+    - Restitution structurée au système client via callback signé (HMAC).
+    - Traçabilité complète (transcription, métriques, historique des callbacks).
+  </Accordion>
+  <Accordion title="Ce que la solution ne fait pas (périmètre POC)">
+    - Pas de dédoublonnage des déclenchements : c'est au système client de garantir l'unicité
+      (un même agent ne doit pas être déclenché deux fois en parallèle).
+    - Pas d'appels entrants (le bot n'est joignable que par rappel automatique).
+    - Pas de SMS / e-mail (canal vocal uniquement).
+    - Pas d'interface de pilotage côté client (l'intégration est purement API).
+  </Accordion>
+</AccordionGroup>
+
+## Principes de conception
+
+- **Séparation intégration / moteur** : un proxy léger expose une API stable au système client et
+  isole le moteur vocal sous-jacent (voir [Architecture](/architecture)).
+- **Contrat d'API stable** : l'interface (endpoints, statuts, format de callback, signature) est
+  un contrat ; les évolutions sont additives.
+- **Observabilité** : chaque appel est tracé (transcription, durée, statut), chaque callback est
+  historisé, et les incidents remontent en alerte (voir [Monitoring](/exploitation/monitoring)).
+- **Sécurité par défaut** : authentification par clé API, callbacks signés HMAC-SHA256, secrets
+  isolés (voir [Sécurité](/securite)).

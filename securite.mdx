@@ -1,0 +1,113 @@
+---
+title: "Sécurité & données"
+description: "Authentification, signature, secrets, données personnelles et sous-traitants"
+---
+
+Cette page synthétise les éléments de sécurité et de traitement des données, à destination d'un
+audit de la solution.
+
+## Authentification & contrôle d'accès
+
+| Surface | Protection |
+| --- | --- |
+| API d'intégration (`/calls/trigger`) | Clé d'API `X-API-Key`, comparaison en **temps constant** (`compare_digest`) |
+| Callbacks sortants | Signés **HMAC-SHA256** (en-tête `X-Viasay-Signature`) |
+| Transport | **HTTPS** uniquement (TLS Let's Encrypt, renouvellement auto) |
+| Dashboard d'admin | **Basic Auth** (hash bcrypt) derrière le reverse proxy |
+| Accès serveur (SSH) | **Clé publique uniquement**, pas d'authentification par mot de passe |
+| Cloisonnement | Environnements **test / prod isolés** au niveau du workflow ; clés distinctes |
+
+## Gestion des secrets
+
+- Tous les secrets (identifiants base de données, clés des fournisseurs, secret HMAC, webhook
+  d'alerte) sont injectés par **variables d'environnement** et stockés **hors du dépôt de code**.
+- Le dépôt **ignore** explicitement les fichiers de secrets (clés, `.env`, états d'infra).
+- **Rotation** possible à la demande (clé d'API, secret HMAC) en cas de suspicion de fuite.
+- La documentation ne contient **aucun secret** (clés, mots de passe, adresses internes).
+
+## Signature des callbacks
+
+Chaque callback est signé en HMAC-SHA256 sur le **corps brut**, avec un secret partagé distinct de
+la clé d'API. Le système client vérifie la signature avant de traiter le message.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Moteur (solution)
+    participant C as Route du système client
+
+    M->>M: sérialise le payload (corps brut)
+    M->>M: signature = HMAC_SHA256(secret, corps_brut)
+    M->>C: POST corps_brut + en-tête X-Viasay-Signature: sha256=…
+    C->>C: recalcule HMAC sur le corps brut reçu
+    C->>C: compare en temps constant (compare_digest)
+    alt signatures identiques
+        C-->>M: 200 OK (traite le callback)
+    else divergentes
+        C-->>M: rejet (ne traite pas)
+    end
+```
+
+<Warning>
+  La vérification doit se faire sur le **corps brut reçu**, sans re-sérialiser le JSON (l'ordre des
+  clés et l'encodage UTF-8 doivent être identiques à l'émission). Une re-sérialisation casserait la
+  signature.
+</Warning>
+
+Procédure et exemples de code (Python, Node.js) dans [Callback](/api/callback).
+
+## Données personnelles traitées
+
+La solution traite des **données à caractère personnel** d'agents (personnes physiques) :
+
+| Donnée | Origine | Usage |
+| --- | --- | --- |
+| Civilité, nom, prénom | Trigger du système client | Personnalisation de l'appel |
+| Numéro de téléphone | Trigger | Établissement de l'appel |
+| Contenu de la conversation | Appel (voix → texte) | Qualification du motif, transcription |
+| Enregistrement / transcription | Généré pendant l'appel | Traçabilité, restitution au client |
+
+### Localisation des données
+
+- **Hébergement principal** : Scaleway, **région Paris (France)**. La base de données, les
+  transcriptions et l'historique restent **sur le territoire français**.
+
+### Sous-traitants et flux de données
+
+Le traitement vocal temps réel s'appuie sur des fournisseurs tiers. Les flux suivants quittent
+l'hébergement principal le temps du traitement :
+
+| Fournisseur | Donnée transmise | Rôle |
+| --- | --- | --- |
+| Twilio | Numéro de téléphone, flux audio | Téléphonie (appel sortant) |
+| Deepgram | Flux audio | Transcription parole → texte |
+| OpenAI | Transcription (texte) | Raisonnement conversationnel |
+| ElevenLabs | Texte à prononcer | Synthèse vocale |
+
+<Warning>
+  Plusieurs de ces sous-traitants opèrent hors UE. L'audit doit prendre en compte ces **transferts**
+  (numéro de téléphone, contenu de la conversation) et s'assurer de l'encadrement contractuel
+  (clauses de traitement des données, base légale, information des personnes). La communication
+  préalable aux agents concernés est à la charge de l'opérateur client.
+</Warning>
+
+### Durée de conservation
+
+Les transcriptions et l'historique des appels sont conservés pour la traçabilité. La **durée de
+rétention** doit être définie et alignée avec la finalité (gestion des absences) et les obligations
+applicables — point à formaliser dans le registre de traitement de l'opérateur.
+
+## Surface d'exposition
+
+- Seuls les ports **80/443** sont exposés publiquement (HTTP→HTTPS via Caddy).
+- Les services internes (base de données, file de tâches, stockage, moteur) ne sont **pas exposés**
+  publiquement ; ils communiquent sur un réseau Docker privé.
+- L'endpoint public se limite à `/api/v1/calls/*` (proxy) et aux webhooks de téléphonie.
+
+## Points d'attention connus (POC)
+
+- **Pas de dédoublonnage serveur** des triggers : le système client doit garantir l'unicité.
+- **Détection de répondeur applicative** : faillible dans de rares cas (voir
+  [Agent injoignable](/bot/injoignable)).
+- **Relance/voicemail** reposant sur des tâches en mémoire : un redémarrage du moteur pendant
+  l'attente d'un rappel peut interrompre la séquence (acceptable au stade POC).

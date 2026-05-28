@@ -1,0 +1,144 @@
+---
+title: "Recevoir le résultat (callback)"
+description: "Callback sortant signé HMAC, 10 statuts, payload, vérification"
+---
+
+## Principe
+
+À la fin de chaque appel, la solution envoie un **`POST` HTTP** sur l'`callback_url` fourni dans le
+trigger, avec le résultat de l'appel. Le corps est signé en **HMAC-SHA256**.
+
+```mermaid
+flowchart LR
+    M["Moteur (solution)"] -->|"POST callback signé (HMAC)"| R["Route du système client"]
+    R -->|"200 OK"| M
+```
+
+La route du système client doit :
+1. Vérifier la signature `X-Viasay-Signature` sur le **corps brut**.
+2. Répondre **`200`** (tout autre code est traité comme un échec).
+
+## En-têtes
+
+| En-tête | Valeur |
+| --- | --- |
+| `Content-Type` | `application/json; charset=utf-8` |
+| `X-Viasay-Signature` | `sha256=<hex>` — HMAC-SHA256 du corps brut |
+
+## Payload
+
+| Champ | Type | Description |
+| --- | --- | --- |
+| `call_id` | string | Identifiant transmis au trigger (renvoyé tel quel) |
+| `customer_id` | string \| null | Identifiant client interne (renvoyé tel quel) |
+| `status` | enum | L'un des **10 statuts** (voir ci-dessous) |
+| `reason` | string \| null | Résumé en une phrase de la raison donnée par l'agent |
+| `estimated_arrival` | string \| null | Heure d'arrivée estimée (`HH:MM`) si retard |
+| `urgent_escalation` | bool | `true` si démission / abandon de poste |
+| `transcript` | string \| null | Transcription complète de la conversation (horodatée) |
+| `first_attempt_at` | datetime | Horodatage du premier essai |
+| `completed_at` | datetime | Horodatage de fin |
+| `duration_seconds` | int | Durée cumulée de l'appel |
+| `attempts` | int | Nombre de tentatives |
+| `answered` | bool | `true` si décroché par un humain |
+| `voicemail_left` | bool | `true` si un message vocal a été déposé |
+| `hangup_by` | enum \| null | `bot` \| `agent` \| `timeout` \| `error` |
+
+## Les 10 statuts
+
+| Statut | Signification |
+| --- | --- |
+| `EN_RETARD` | L'agent arrive mais en retard (heure estimée dans `estimated_arrival` si fournie) |
+| `ABSENT_JOURNEE` | L'agent ne viendra pas (maladie, raison personnelle…) |
+| `DEMISSION_ABANDON` | Abandon de poste / démission → `urgent_escalation: true` |
+| `DEJA_SUR_SITE` | L'agent déclare avoir déjà pointé / être sur place |
+| `WRONG_NUMBER` | L'interlocuteur n'est pas l'agent attendu |
+| `INJOIGNABLE` | Agent non joint après les tentatives (répondeur / pas de réponse) |
+| `REFUS_DE_REPONDRE` | L'agent refuse de répondre / est agressif |
+| `LANGUE_INCOMPATIBLE` | L'agent ne comprend pas le français |
+| `AUTRE` | Cas inattendu non classable |
+| `FAILED` | Échec technique de l'appel (numéro invalide, erreur opérateur) |
+
+## Exemple de callback reçu
+
+```json
+{
+  "call_id": "abc-12345",
+  "customer_id": "client-interne-001",
+  "status": "EN_RETARD",
+  "reason": "L'agent sera en retard d'environ dix minutes.",
+  "estimated_arrival": "07:10",
+  "urgent_escalation": false,
+  "transcript": "[08:34:55] assistant: Bonjour M. Dupont, ici Société Exemple...\n[08:35:10] user: Oui, j'ai du retard, j'arrive dans dix minutes.\n[08:35:13] assistant: Très bien, n'oubliez pas de pointer en arrivant.",
+  "first_attempt_at": "2026-05-28T08:34:30Z",
+  "completed_at": "2026-05-28T08:35:20Z",
+  "duration_seconds": 33,
+  "attempts": 1,
+  "answered": true,
+  "voicemail_left": false,
+  "hangup_by": "bot"
+}
+```
+
+## Vérifier la signature HMAC
+
+La signature est calculée sur le **corps brut** de la requête (octets reçus), avec le secret
+partagé. **Ne pas re-sérialiser le JSON** avant de vérifier (l'ordre des clés et l'encodage doivent
+être ceux du corps reçu).
+
+<CodeGroup>
+
+```python Python
+import hmac, hashlib
+
+def verifier_signature(corps_brut: bytes, entete_signature: str, secret: str) -> bool:
+    attendu = "sha256=" + hmac.new(
+        secret.encode("utf-8"), corps_brut, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(attendu, entete_signature)
+```
+
+```javascript Node.js
+const crypto = require("crypto");
+
+function verifierSignature(corpsBrut, enteteSignature, secret) {
+  const attendu =
+    "sha256=" +
+    crypto.createHmac("sha256", secret).update(corpsBrut).digest("hex");
+  return crypto.timingSafeEqual(Buffer.from(attendu), Buffer.from(enteteSignature));
+}
+```
+
+</CodeGroup>
+
+## Politique de relance du callback
+
+```mermaid
+flowchart TD
+    send["POST callback (signé)"] --> resp{"Réponse de<br/>la route client"}
+    resp -->|"2xx"| ok["Succès — terminé"]
+    resp -->|"4xx"| client["Erreur cliente :<br/>pas de retry + alerte"]
+    resp -->|"5xx / timeout"| retry{"Déjà<br/>réessayé ?"}
+    retry -->|"Non"| wait["Attendre ~30 s puis 1 retry"]
+    wait --> send
+    retry -->|"Oui"| lost["Échec définitif :<br/>journalisé + alerte"]
+```
+
+<Note>
+  Si la route du client renvoie un **5xx** ou ne répond pas (timeout), la solution **réessaie une
+  fois** (~30 s plus tard). Au-delà, l'échec est journalisé **et une alerte est émise** (voir
+  [Monitoring](/exploitation/monitoring)). Un **4xx** n'est pas réessayé (erreur cliente) mais
+  déclenche également une alerte. Le résultat n'est **jamais perdu côté solution** (il reste en
+  base) : un rejeu manuel est possible une fois la route du client rétablie.
+</Note>
+
+## Exigences pour la route du client
+
+| Exigence | Détail |
+| --- | --- |
+| Méthode | `POST` |
+| TLS | HTTPS obligatoire (fourni au trigger via `callback_url`) |
+| Réponse attendue | `200` (tout autre code = échec) |
+| Vérification | Signature HMAC sur le **corps brut** avant traitement |
+| Idempotence côté client | Recommandée : un retry peut livrer deux fois le même callback |
+| Délai de réponse | Répondre rapidement (timeout côté solution ~10 s) |

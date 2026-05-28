@@ -1,0 +1,128 @@
+---
+title: "Agent injoignable & répondeur"
+description: "Détection de répondeur, relances, message vocal, statut INJOIGNABLE"
+---
+
+## Enjeu
+
+Une part importante des agents appelés ne décroche pas. Le système doit alors **relancer**,
+**laisser un message** au dernier essai, et **signaler l'injoignabilité** au système client — le tout
+en garantissant **un seul callback final** et **aucun faux motif**.
+
+## Stratégie de détection retenue
+
+Deux approches de détection de répondeur existent ; la solution retient la **détection applicative**
+pour privilégier la latence.
+
+| Approche | Principe | Latence au décroché | Inconvénient |
+| --- | --- | --- | --- |
+| Détection télécom synchrone (AMD) | L'opérateur tranche humain/machine **avant** de connecter le bot | **~8 s ajoutées** (l'opérateur « écoute ») | Trop lent côté humain |
+| **Détection applicative** *(retenue)* | Le bot démarre tout de suite ; un détecteur analyse le 1ᵉʳ tour de parole **en parallèle** | **~1 s** | Faillible dans de rares cas |
+
+<Note>
+  Avec la détection applicative, le bot démarre en **~1 seconde** au décroché (mesuré). Le détecteur
+  de répondeur tourne en parallèle ; dès qu'une messagerie est identifiée (~6–10 s), le bot est
+  interrompu **avant** d'avoir conclu un motif.
+</Note>
+
+<Warning>
+  Limite assumée : si le détecteur manque un répondeur (cas rare, ex. annonce atypique), le bot peut
+  dialoguer avec l'annonce et conclure un motif erroné. C'est le compromis retenu pour garantir une
+  latence basse côté humain. La détection télécom (mode « attente du bip ») reste utilisée pour
+  **l'appel de dépôt de message** au dernier essai.
+</Warning>
+
+## Déroulé de la relance
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Moteur
+    participant A as Agent (répondeur)
+    participant C as Système client
+
+    Note over M,A: Essai 1 (immédiat)
+    M->>A: appel
+    A-->>M: messagerie décroche
+    M->>M: détecteur → "voicemail_detected"
+    M->>M: raccroche, programme rappel (PAS de callback)
+
+    Note over M,A: Essai 2 (+15 s)
+    M->>A: rappel
+    A-->>M: messagerie décroche
+    M->>M: raccroche, programme rappel (PAS de callback)
+
+    Note over M,A: Essai 3 (+5 min, dernier)
+    M->>A: rappel (mode "attente du bip")
+    A-->>M: messagerie décroche + bip
+    M->>A: dépose le message vocal (synthèse)
+    M->>C: callback unique → INJOIGNABLE
+    C-->>M: 200 OK
+```
+
+## Mécanique technique
+
+```mermaid
+flowchart TD
+    detect["Détecteur applicatif<br/>(call_disposition = voicemail_detected)"] --> route{"Tentative<br/>< max ?"}
+    route -->|"Oui"| relance["Raccroche + tâche de rappel différée<br/>(file ARQ, délais 15 s / 5 min)"]
+    relance --> noCB["Aucun callback envoyé"]
+    route -->|"Non (dernier essai)"| vmcall["Appel dédié 'message vocal'<br/>(détection télécom, attente du bip)"]
+    vmcall --> play["Lecture du message (TTS pré-enregistré)"]
+    play --> cb["Callback unique → INJOIGNABLE"]
+```
+
+- À la détection d'un répondeur, le run est marqué `voicemail_detected` ; la décision (relancer vs
+  message final) est prise centralement au moment où le callback aurait dû partir.
+- Tant qu'il reste des essais → une **tâche de rappel différée** est programmée (file Redis/ARQ),
+  **sans émettre de callback**.
+- Au **dernier essai** → un **appel dédié** est déclenché en mode « attente du bip » pour caler le
+  message après le signal sonore, puis le callback `INJOIGNABLE` est envoyé.
+
+<Note>
+  Les **délais** (immédiat / +15 s / +5 min) et le **nombre de tentatives** (3) sont des paramètres
+  de configuration, ajustables sans changer le contrat d'API.
+</Note>
+
+## Message vocal déposé
+
+Message générique pré-enregistré (synthèse vocale du bot), par exemple :
+
+> « Bonjour. Votre pointage n'a pas été enregistré sur votre chantier ce matin. Merci de contacter
+> votre inspecteur dès que possible. Au revoir. »
+
+Le fichier audio est servi par le moteur et joué via une instruction de lecture (`<Play>` côté
+téléphonie), calée sur le bip grâce à la détection télécom de fin d'annonce.
+
+## Callback unique et final
+
+Quel que soit le nombre de tentatives, **un seul callback** est émis pour un `call_id`, au dernier
+essai :
+
+```json
+{
+  "status": "INJOIGNABLE",
+  "answered": false,
+  "voicemail_left": true,
+  "attempts": 3
+}
+```
+
+Les essais intermédiaires (1 et 2) **n'émettent aucun callback** : le système client reçoit un
+résultat **unique**.
+
+## INJOIGNABLE vs FAILED
+
+| Situation | Statut | Distinction |
+| --- | --- | --- |
+| Répondeur / pas de réponse après relances | `INJOIGNABLE` | L'agent existe mais n'a pas été joint |
+| Numéro invalide, erreur opérateur (busy technique) | `FAILED` | L'appel n'a pas pu aboutir techniquement |
+
+## Robustesse
+
+<Warning>
+  La séquence de relance/voicemail s'appuie sur des **tâches différées**. Un redémarrage du moteur
+  pendant l'attente d'un rappel peut interrompre la séquence (acceptable au stade POC). Une
+  implémentation entièrement persistante (file durable) est l'évolution naturelle pour la montée en
+  charge.
+</Warning>

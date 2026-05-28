@@ -1,0 +1,147 @@
+---
+title: "Déclencher un appel"
+description: "POST /api/v1/calls/trigger — payload, validation, exemples"
+---
+
+## Endpoint
+
+```
+POST https://callbot.viasay.fr/api/v1/calls/trigger
+```
+
+En-têtes : `X-API-Key: <VOTRE_CLE_API>` et `Content-Type: application/json`.
+
+## Payload
+
+Le payload est « à plat » (JSON simple). Le proxy le transforme ensuite en variables de contexte
+pour le moteur vocal.
+
+### Champs requis
+
+| Champ | Type | Description |
+| --- | --- | --- |
+| `call_id` | string (≤128) | Identifiant unique côté système client (traçabilité, renvoyé tel quel) |
+| `civilite` | `"M."` \| `"Mme"` | Civilité de l'agent (utilisée pour le salut, jamais le prénom) |
+| `first_name` | string | Prénom de l'agent |
+| `last_name` | string | Nom de famille (utilisé pour le salut : « Bonjour M. Dupont ») |
+| `phone_number` | string E.164 | Numéro mobile de l'agent (ex. `+33612345678`) |
+| `company_name` | string | Nom de la société / de l'opérateur |
+| `site_name` | string | Nom du chantier / site de travail |
+| `expected_time` | string | Heure de pointage prévue (`HH:MM`, `H:MM` ou `HHhMM`, ex. `07:00`) |
+| `callback_url` | URL **HTTPS** | URL où le résultat sera renvoyé |
+
+### Champs optionnels
+
+| Champ | Type | Description |
+| --- | --- | --- |
+| `customer_id` | string (≤128) | Identifiant client interne, renvoyé tel quel dans le callback (mapping côté client) |
+| `site_address` | string | Adresse du site (lue à l'agent s'il la demande) |
+| `expected_end_time` | string | Heure de fin de vacation |
+| `inspector_civilite` | `"M."` \| `"Mme"` | Civilité du responsable/inspecteur |
+| `inspector_first_name` | string | Prénom de l'inspecteur |
+| `inspector_last_name` | string | Nom de l'inspecteur (communiqué à l'agent s'il le demande) |
+| `inspector_phone_number` | string E.164 | Téléphone de l'inspecteur (communiqué si demandé) |
+
+<Note>
+  **`expected_time` et les heures** : envoyez l'heure au format numérique (`07:00`, `7h00`). Le
+  moteur la **verbalise automatiquement** pour la synthèse vocale (« sept heures »). N'envoyez pas
+  l'heure en toutes lettres — c'est le moteur qui s'en charge.
+</Note>
+
+## Validation
+
+Le proxy applique une validation stricte avant d'accepter la requête :
+
+- `phone_number` / `inspector_phone_number` : format **E.164** (`^\+[1-9]\d{1,14}$`). Sinon `422`.
+- `callback_url` : doit être en **HTTPS**. Sinon `422`.
+- `expected_time` : `HH:MM`, `H:MM` ou `HHhMM`. Sinon `422`.
+- `civilite` : `"M."` ou `"Mme"` uniquement. Sinon `422`.
+- `call_id` requis. Sinon `422`.
+
+## Exemple complet
+
+<CodeGroup>
+
+```bash curl
+curl -X POST https://callbot.viasay.fr/api/v1/calls/trigger \
+  -H "X-API-Key: <VOTRE_CLE_API>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "call_id": "abc-12345",
+    "customer_id": "client-interne-001",
+    "civilite": "M.",
+    "first_name": "Jean",
+    "last_name": "Dupont",
+    "phone_number": "+33612345678",
+    "company_name": "Société Exemple",
+    "site_name": "Site Centre-Ville",
+    "site_address": "10 rue de la Paix, 75002 Paris",
+    "expected_time": "07:00",
+    "expected_end_time": "11:00",
+    "inspector_civilite": "Mme",
+    "inspector_last_name": "Martin",
+    "inspector_phone_number": "+33123456789",
+    "callback_url": "https://votre-domaine.example/callbot/callback"
+  }'
+```
+
+```json Réponse 202
+{
+  "call_id": "abc-12345",
+  "status": "QUEUED",
+  "created_at": "2026-05-28T08:00:00Z",
+  "message": "Appel programmé, premier essai imminent"
+}
+```
+
+</CodeGroup>
+
+### Exemple d'erreur de validation (`422`)
+
+Les erreurs de validation suivent le format standard FastAPI : un tableau `detail` indiquant le
+champ fautif (`loc`) et le motif (`msg`).
+
+```json Réponse 422
+{
+  "detail": [
+    {
+      "type": "value_error",
+      "loc": ["body", "phone_number"],
+      "msg": "Value error, Numéro invalide : doit être au format E.164 (ex: +33612345678).",
+      "input": "0612345678"
+    }
+  ]
+}
+```
+
+| Cas d'erreur | `loc` | Message |
+| --- | --- | --- |
+| Numéro non E.164 | `phone_number` | Doit être au format E.164 |
+| Callback non HTTPS | `callback_url` | Doit être en HTTPS |
+| Heure invalide | `expected_time` | `HH:MM`, `H:MM` ou `HHhMM` |
+| Civilité hors enum | `civilite` | `M.` ou `Mme` |
+| Champ requis manquant | (champ) | Field required |
+
+## Idempotence
+
+<Warning>
+  La solution **ne garantit pas l'idempotence** : deux triggers avec le même `call_id` créent deux
+  appels. C'est au **système client de dédoublonner** (ne pas déclencher deux fois le même agent en
+  parallèle).
+</Warning>
+
+## Cycle de vie après acceptation
+
+Un `202` signifie que l'appel est **mis en file**, pas qu'il a abouti. La suite est asynchrone :
+
+```mermaid
+flowchart LR
+    q["202 QUEUED"] --> ring["Sonnerie"]
+    ring --> ip["En cours (décroché)"]
+    ip --> done["Terminé → callback"]
+    ring -->|"répondeur"| vm["Relances → INJOIGNABLE"]
+    ring -->|"échec technique"| failed["FAILED → callback"]
+```
+
+Le résultat définitif est **toujours** communiqué via le [callback](/api/callback) (jamais en
+réponse synchrone au trigger).

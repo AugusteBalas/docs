@@ -1,0 +1,85 @@
+---
+title: "Environnements & authentification"
+description: "Endpoint unique, environnements test/prod, authentification par clé API"
+---
+
+## Endpoint
+
+Toutes les requêtes passent par un endpoint HTTPS unique :
+
+```
+https://callbot.viasay.fr/api/v1/calls/trigger
+```
+
+<Note>
+  Le certificat TLS est géré automatiquement (Let's Encrypt, renouvellement auto). Seul le HTTPS
+  est accepté.
+</Note>
+
+## Authentification
+
+L'authentification se fait par clé d'API transmise dans l'en-tête **`X-API-Key`**. Le serveur
+compare la clé en temps constant (`compare_digest`) pour éviter les attaques temporelles.
+
+```bash
+curl -X POST https://callbot.viasay.fr/api/v1/calls/trigger \
+  -H "X-API-Key: <VOTRE_CLE_API>" \
+  -H "Content-Type: application/json" \
+  -d '{ ... }'
+```
+
+| Réponse | Signification |
+| --- | --- |
+| `202 Accepted` | Requête acceptée, appel mis en file |
+| `401 Unauthorized` | En-tête `X-API-Key` manquant ou clé invalide |
+| `422 Unprocessable Entity` | Payload invalide (champ manquant, format incorrect) |
+| `500 Internal Server Error` | Erreur côté serveur |
+
+## Environnements test & production
+
+Deux environnements **isolés au niveau du workflow** cohabitent sur la **même infrastructure** et le
+**même endpoint**. Ce n'est pas l'URL qui distingue les environnements, mais **la clé d'API** :
+
+<CardGroup cols={2}>
+  <Card title="Test" icon="flask">
+    Clé de test (préfixe `..._TEST_...`). Route vers un workflow d'itération isolé. Permet de
+    valider l'intégration et d'itérer sur les scénarios **sans risque d'appeler un agent réel**.
+  </Card>
+  <Card title="Production" icon="rocket">
+    Clé de production. Route vers le workflow réel : **les triggers déclenchent de vrais appels**.
+    La clé prod est transmise uniquement au moment du passage en production.
+  </Card>
+</CardGroup>
+
+```mermaid
+flowchart LR
+    test["Clé de test<br/>(…_TEST_…)"] --> proxy["proxy d'intégration"]
+    prod["Clé de production"] --> proxy
+    proxy -->|"si clé test"| wtest["Workflow TEST<br/>(itération, agents non réels)"]
+    proxy -->|"si clé prod"| wprod["Workflow PROD<br/>(vrais appels)"]
+```
+
+Concrètement, le proxy maintient une table `{ clé → (workflow, environnement) }`. À chaque requête,
+il identifie la clé, en déduit le workflow cible, et stocke l'environnement sur la requête avant de
+transmettre l'appel au moteur. Une clé inconnue est rejetée en `401`.
+
+<Warning>
+  La clé de production déclenche des appels téléphoniques réels (facturés). Conservez les clés comme
+  des secrets : pas de commit en clair, stockage en coffre / variables d'environnement. Rotation
+  possible à la demande en cas de suspicion de fuite.
+</Warning>
+
+### Bonnes pratiques de test
+
+- Utiliser ses propres numéros (poste interne dédié) pendant l'intégration.
+- Pointer le `callback_url` sur une URL de réception qui répond `200` (ex. un service de capture de
+  webhooks) tant que la route définitive n'est pas prête.
+- La clé de test reste active après le passage en production, pour valider de nouveaux scénarios
+  sans appeler de vrais agents.
+
+## Signature des callbacks (HMAC)
+
+Les callbacks envoyés par la solution sont signés en **HMAC-SHA256**. Un **secret partagé** (distinct
+de la clé d'API) permet de vérifier l'authenticité de chaque callback. Ce secret est **commun aux
+environnements test et prod** (il prouve l'origine, indépendamment du workflow). Détails et
+vérification dans [Callback](/api/callback).

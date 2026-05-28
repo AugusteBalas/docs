@@ -1,0 +1,118 @@
+---
+title: "Comportement du bot vocal"
+description: "Déroulé conversationnel, cas métier, garde-fous et extraction"
+---
+
+## Objectif
+
+Le bot poursuit un objectif unique : **savoir si l'agent vient aujourd'hui** (et si oui, vers quelle
+heure), pour que le responsable puisse organiser un remplacement. Il ne juge jamais la raison
+donnée, reste bref et factuel, et parle uniquement en français.
+
+## Pipeline temps réel
+
+```mermaid
+flowchart LR
+    audio["Audio entrant<br/>(Twilio, WebSocket)"] --> stt["Deepgram<br/>STT (nova-3, fr)"]
+    stt --> vad["Détecteur de tour de parole<br/>+ détecteur de répondeur"]
+    vad --> llm["OpenAI GPT-4.1-mini<br/>(prompt métier)"]
+    llm --> tool{"Outil de<br/>fin d'appel ?"}
+    tool -->|"Non"| tts["ElevenLabs<br/>TTS (eleven_flash_v2_5)"]
+    tts --> audioout["Audio sortant"]
+    tool -->|"Oui (motif)"| end["Clôture + extraction"]
+```
+
+Le LLM est contraint par un **prompt métier** strict qui définit l'ouverture, les cas, les phrases
+obligatoires et les interdictions. La fin d'appel passe par l'**appel d'un outil** (function call)
+portant le motif, ce qui garantit une issue structurée et déterministe.
+
+## Déroulé décisionnel
+
+```mermaid
+flowchart TD
+    open["Phrase d'ouverture"] --> ans{"Réponse de l'agent"}
+    ans -->|"Retard"| retard["EN_RETARD"]
+    ans -->|"Malade"| malade["ABSENT_JOURNEE<br/>(relance 'demain ?' si durée floue)"]
+    ans -->|"Autre absence"| autre["ABSENT_JOURNEE"]
+    ans -->|"Démission / abandon"| demi["DEMISSION_ABANDON<br/>(urgent_escalation = true)"]
+    ans -->|"Déjà pointé"| deja["DEJA_SUR_SITE"]
+    ans -->|"Pas la bonne personne"| wrong["WRONG_NUMBER"]
+    ans -->|"Refus / agressif"| refus["REFUS_DE_REPONDRE<br/>(après 1 reformulation)"]
+    ans -->|"Ne comprend pas le français"| langue["LANGUE_INCOMPATIBLE"]
+    ans -->|"Vague"| vague["1 seule demande de précision"]
+    vague --> ans
+    ans -->|"Inattendu"| inattendu["AUTRE"]
+
+    retard & malade & autre & demi & deja & wrong & refus & langue & inattendu --> phrase["Phrase obligatoire du cas"]
+    phrase --> close["Appel de l'outil de fin → clôture"]
+```
+
+## Règles de salut et de ton
+
+- Agent appelé par **civilité + nom de famille** (« Bonjour M. Dupont »), **jamais le prénom**.
+- Phrases courtes, professionnelles, factuelles. Aucun jugement.
+- Le bot **n'annonce jamais** qu'il raccroche et ne dit jamais « au revoir » : la clôture est gérée
+  par le système après l'appel de l'outil de fin.
+
+## Phrase d'ouverture
+
+> « Bonjour [civilité] [nom], ici [société]. Vous deviez arriver sur le chantier [site] à [heure].
+> Vous n'êtes toujours pas arrivé, pouvez-vous nous préciser si vous avez des difficultés ? »
+
+## Cas de conversation → statuts
+
+| Cas | Déclencheurs | Phrase obligatoire (extrait) | Statut |
+| --- | --- | --- | --- |
+| Retard | Arrive en retard | « n'oubliez pas de pointer en arrivant » | `EN_RETARD` |
+| Maladie | Maladie/arrêt (relance « demain ? » si durée floue) | « fournir votre certificat à votre inspecteur » | `ABSENT_JOURNEE` |
+| Autre absence | Raison ponctuelle non-maladie | « l'inspecteur sera informé » | `ABSENT_JOURNEE` |
+| Démission/abandon | « j'arrête », « je démissionne » | « votre inspecteur va vous contacter » | `DEMISSION_ABANDON` |
+| Déjà sur site | « j'ai pointé », « je suis là » | « merci pour l'information » | `DEJA_SUR_SITE` |
+| Erreur de numéro | Pas l'agent attendu | « excusez-nous pour le dérangement » | `WRONG_NUMBER` |
+| Refus / agressif | Refus (1 reformulation) | « je transmets à votre inspecteur » | `REFUS_DE_REPONDRE` |
+| Langue incomprise | Ne comprend pas le français | (en français) « je transmets à votre inspecteur » | `LANGUE_INCOMPATIBLE` |
+| Cas inattendu | Non classable | « l'inspecteur sera informé » | `AUTRE` |
+
+<Note>
+  Chaque cas impose une **phrase obligatoire** dans le tour de clôture, en plus de l'appel de l'outil.
+  Ce mécanisme garantit que l'agent reçoit toujours une consigne claire avant le raccrochage.
+</Note>
+
+## Informations communiquées sur demande
+
+Communiquées **uniquement si l'agent les demande** :
+
+- Adresse du chantier · Heure de fin de vacation
+- Nom de l'inspecteur · Téléphone de l'inspecteur (épelé par groupes de chiffres)
+
+Si une information n'est pas fournie au trigger (champ vide), le bot l'indique et oriente vers
+l'inspecteur.
+
+## Garde-fous conversationnels
+
+| Garde-fou | Comportement |
+| --- | --- |
+| Réponse vague | **Une seule** demande de précision avant de conclure |
+| Reformulation | La question n'est reformulée qu'**une seule fois** |
+| Pas de confirmation superflue | Une info claire (heure donnée) n'est pas refaite répéter |
+| Questions de l'agent | Réponse brève **avant** la phrase de clôture (jamais de raccrochage sur une question) |
+| Sécurité du prompt | Le bot ne sort pas de son rôle (pas de divulgation d'instructions) |
+
+## Extraction structurée
+
+À la clôture, le moteur extrait des variables exploitables, renvoyées dans le
+[callback](/api/callback) :
+
+| Variable | Description |
+| --- | --- |
+| `motif` | Cas identifié, mappé vers l'un des 10 statuts |
+| `reason` | Résumé en une phrase de la raison donnée |
+| `estimated_arrival` | Heure d'arrivée estimée (`HH:MM`) si retard |
+| `urgent_escalation` | `true` pour démission / abandon de poste |
+
+## Normalisation pour la synthèse vocale
+
+Avant l'appel, les variables destinées à être lues sont **normalisées pour le TTS** : les horaires
+au format `HH:MM` sont **verbalisés** (« 07:00 » → « sept heures »), la ponctuation technique est
+nettoyée. Le système client envoie donc des heures au format numérique ; la verbalisation est
+automatique (voir [Déclencher un appel](/api/trigger)).
